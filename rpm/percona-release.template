@@ -1,18 +1,18 @@
 Name:         percona-release
 Version:      @@VERSION@@
 Release:      @@RELEASE@@
-Summary:      Package to install Percona GPG key and YUM repo
+Summary:      Package to install Percona GPG key and YUM/zypper repo
 License:      GPL-3.0+
 Group:        System Environment/Base
 BuildArch:    noarch
 BuildRoot:    %{_tmppath}/%{name}-%{version}-%{release}-%{_arch}
-Requires:     findutils curl grep
+Requires:     findutils curl grep gawk
 Source0:      PERCONA-PACKAGING-KEY
 Source1:      percona-release.sh
 Source2:      RPM-GPG-KEY-Percona
 
 %description
-%{name} package contains Percona GPG public keys and Percona repository configuration for YUM
+%{name} package contains Percona GPG public keys and Percona repository configuration for YUM (dnf) and zypper
 
 %clean
 %{__rm} -rf %{buildroot}
@@ -32,6 +32,10 @@ Source2:      RPM-GPG-KEY-Percona
 
 %files
 %defattr(-, root, root, 0644)
+%if 0%{?suse_version}
+# RHEL's release package owns this directory; on SUSE no package does.
+%dir %{_sysconfdir}/pki/rpm-gpg
+%endif
 %{_sysconfdir}/pki/rpm-gpg/PERCONA-PACKAGING-KEY
 %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-Percona
 %attr(755, root, root) %{_bindir}/percona-release
@@ -43,9 +47,12 @@ Source2:      RPM-GPG-KEY-Percona
 
 %post
 #
-OS=$(cat /etc/system-release | tr -dc '0-9.'|awk -F'.' {'print $1'})
-if [ "x${OS}" = "x7" ]; then
-    rpm --import %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-Percona
+# SUSE has no /etc/system-release.
+if [ -f /etc/system-release ]; then
+    OS=$(cat /etc/system-release | tr -dc '0-9.'|awk -F'.' {'print $1'})
+    if [ "x${OS}" = "x7" ]; then
+        rpm --import %{_sysconfdir}/pki/rpm-gpg/RPM-GPG-KEY-Percona
+    fi
 fi
 #
 if [ -f /etc/default/percona-release ]; then
@@ -77,8 +84,10 @@ EOF
 #
 if [ $1 -eq 0 ]; then
   %{_bindir}/percona-release disable all
-  mv /etc/yum.repos.d/percona-prel-release.repo /etc/yum.repos.d/percona-prel-release.repo.bak >/dev/null 2>&1 || :
-  mv /etc/yum.repos.d/percona-telemetry-release.repo /etc/yum.repos.d/percona-telemetry-release.repo.bak >/dev/null 2>&1 || :
+  for dir in /etc/yum.repos.d /etc/zypp/repos.d; do
+    mv $dir/percona-prel-release.repo $dir/percona-prel-release.repo.bak >/dev/null 2>&1 || :
+    mv $dir/percona-telemetry-release.repo $dir/percona-telemetry-release.repo.bak >/dev/null 2>&1 || :
+  done
 fi
 #
 

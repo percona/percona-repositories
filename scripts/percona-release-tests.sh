@@ -2,8 +2,12 @@
 #
 set -o xtrace
 #
+#          SUSE (SLES, openSUSE Leap)
+if [[ -d /etc/zypp/repos.d ]] && command -v zypper >/dev/null 2>&1; then
+  LOCATION=/etc/zypp/repos.d
+  EXT=repo
 #          RH derivatives      and          Amazon Linux
-if [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
+elif [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
   LOCATION=/etc/yum.repos.d
   EXT=repo
 elif [[ -f /etc/debian_version ]]; then

@@ -268,11 +268,35 @@ ORIGINAL_REPOS="original"
 AUTOUPDATE=NO
 MODIFIED=NO
 REPOFILE=""
+#
+function get_suse_os_ver {
+  # Repository directory for a SUSE system, from /etc/os-release: sles15,
+  # sles16, leap16, ...  Major version only, like the RHEL directories
+  # (8, 9, 10); anything else (e.g. Tumbleweed) gets its ID and is reported
+  # as unsupported by check_os_support.
+  local id version_id
+  id=$(. /etc/os-release && echo "${ID}")
+  version_id=$(. /etc/os-release && echo "${VERSION_ID}")
+  case ${id} in
+    sles|sled)     echo "sles${version_id%%.*}" ;;
+    opensuse-leap) echo "leap${version_id%%.*}" ;;
+    *)             echo "${id}" ;;
+  esac
+}
+#          SUSE (SLES, openSUSE Leap)
+if [[ -d /etc/zypp/repos.d ]] && command -v zypper >/dev/null 2>&1; then
+  LOCATION=/etc/zypp/repos.d
+  EXT=repo
+  PKGTOOL=zypper
+  # SUSE packages are published under <repo>/zypp, RHEL ones under <repo>/yum.
+  RPM_TREE=zypp
+  ARCH=$(rpm --eval %_arch)
 #          RH derivatives      and          Amazon Linux
-if [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
+elif [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
   LOCATION=/etc/yum.repos.d
   EXT=repo
   PKGTOOL=dnf
+  RPM_TREE=yum
   ARCH=$(rpm --eval %_arch)
 elif [[ -f /etc/debian_version ]]; then
   LOCATION=/etc/apt/sources.list.d
@@ -284,12 +308,24 @@ else
   exit 1
 fi
 #
+function get_enabled_rpm_repo_ids {
+  # Repo ids (e.g. "prel-release-noarch") of the enabled Percona repos on
+  # dnf and zypper systems.  The match runs on the whole line so that it
+  # also sees the repo name ("Percona Release ...").
+  if [[ ${PKGTOOL} = zypper ]]; then
+    # "zypper lr -E" prints a table: "  # | Alias | Name | Enabled | ...".
+    zypper --non-interactive --no-refresh lr -E 2>/dev/null | grep -Ei -e "percona|sysbench|proxysql|pmm" | awk -F'|' '$1 ~ /^ *[0-9]+ *$/ {gsub(/ /, "", $2); print $2}'
+  else
+    dnf repolist enabled | grep -Ei -e "percona|sysbench|proxysql|pmm" | awk '{print $1}' | awk -F'/' '{print $1}'
+  fi
+}
+#
 function get_enabled_repo_lines {
   # Raw "family - component" lines for every enabled repo. This is the single
   # source of truth used both to display enabled repos and to know which
   # product families to check for installed packages.
-  if [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
-    for line in $(dnf repolist enabled | grep -Ei -e "percona|sysbench|proxysql|pmm" | awk '{print $1}' | awk -F'/' '{print $1}' ); do
+  if [[ ${PKGTOOL} = dnf ]] || [[ ${PKGTOOL} = zypper ]]; then
+    for line in $(get_enabled_rpm_repo_ids); do
       count=$(grep -o '-' <<< $line | wc -l)
       if [[ $count = 3 ]]; then
         echo $line | awk -F '-' '{print $1"-"$2,"- "$3,"| "$4}'
@@ -307,7 +343,7 @@ function get_enabled_repo_lines {
 #
 function show_enabled {
   echo "The following repositories are enabled on your system:"
-  if [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
+  if [[ ${PKGTOOL} = zypper ]] || [[ -f /etc/redhat-release ]] || [[ -f /etc/system-release ]]; then
     get_enabled_repo_lines
   elif [[ -f /etc/debian_version ]]; then
     get_enabled_repo_lines
@@ -347,6 +383,21 @@ function collect_installed_by_repo {
       ver=$(trim_version "$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${pkg}" 2>/dev/null)")
       _out+=("${family}|${pkg}|${ver}")
     done <<< "${candidates}"
+  elif [[ ${PKGTOOL} = zypper ]]; then
+    # zypper does not record the repo a package was installed from; a
+    # package counts as coming from an enabled Percona repo when that repo
+    # carries the installed version.  The table is
+    # "S | Name | Type | Version | Arch | Repository".
+    local alias _status _type _rest
+    for alias in $(get_enabled_rpm_repo_ids); do
+      family=$(echo "${alias}" | sed -E 's/-(release|testing|experimental)(-[a-zA-Z0-9_]+)?$//')
+      while IFS='|' read -r _status pkg _type ver _rest; do
+        pkg=$(echo ${pkg})
+        ver=$(trim_version "$(echo ${ver})")
+        [[ -z ${pkg} ]] && continue
+        _out+=("${family}|${pkg}|${ver}")
+      done < <(zypper --non-interactive --no-refresh search --installed-only --details --type package --repo "${alias}" 2>/dev/null | awk -F'|' '$1 ~ /^i/')
+    done
   elif [[ ${PKGTOOL} = "apt-get" ]]; then
     candidates=$(dpkg-query -W -f='${Package}\n' 2>/dev/null | grep -Ei '^percona|^proxysql|^pmm|^sysbench')
     while read -r pkg; do
@@ -506,8 +557,10 @@ function check_specified_repo {
 function check_os_support {
    REPO_NAME=$1
    COMPONENT=$2
-   if [[ ${PKGTOOL} = dnf ]]; then
-    if [ -f /etc/os-release ]; then
+   if [[ ${PKGTOOL} = dnf ]] || [[ ${PKGTOOL} = zypper ]]; then
+    if [[ ${PKGTOOL} = zypper ]]; then
+      OS_VER=$(get_suse_os_ver)
+    elif [ -f /etc/os-release ]; then
       OS_VER=$(grep VERSION_ID= /etc/os-release | awk -F'"' '{print $2}' | awk -F'.' '{print $1}')
     else
       OS_VER=$(cat /etc/system-release | awk '{print $(NF-1)}' | awk -F'.' '{print $1}')
@@ -519,9 +572,9 @@ function check_os_support {
     fi
 
     if [[ "${REPO_NAME}" == *-eol ]]; then
-      reply=$("${CURL_EXEC[@]}" -Is ${URL}/private/${USER_NAME}-${REPO_TOKEN}/${REPO_NAME}/yum/${COMPONENT}/${OS_VER}/ | head -n 1 | awk '{print $2}')
+      reply=$("${CURL_EXEC[@]}" -Is ${URL}/private/${USER_NAME}-${REPO_TOKEN}/${REPO_NAME}/${RPM_TREE}/${COMPONENT}/${OS_VER}/ | head -n 1 | awk '{print $2}')
     else
-      reply=$("${CURL_EXEC[@]}" -Is ${URL}/${REPO_NAME}/yum/${COMPONENT}/${OS_VER}/ | head -n 1 | awk '{print $2}')
+      reply=$("${CURL_EXEC[@]}" -Is ${URL}/${REPO_NAME}/${RPM_TREE}/${COMPONENT}/${OS_VER}/ | head -n 1 | awk '{print $2}')
     fi
   elif [[ ${PKGTOOL} = "apt-get" ]]; then
     OS_VER=$(lsb_release -sc)
@@ -624,6 +677,8 @@ function show_message {
   echo "<*> All done!"
   if [[ ${MODIFIED} = YES ]] && [[ ${PKGTOOL} = "apt-get" ]]; then
     echo "==> Please run \"${PKGTOOL} update\" to apply changes"
+  elif [[ ${MODIFIED} = YES ]] && [[ ${PKGTOOL} = zypper ]]; then
+    echo "==> Please run \"zypper refresh\" to apply changes"
   fi
 }
 #
@@ -667,7 +722,13 @@ function run_update {
 #
 function create_yum_repo {
   local _repo=${1}
-  if [ -f /etc/os-release ]; then
+  # dnf expands $releasever itself; zypper's $releasever is the product
+  # version (15.7, 16.0), so zypper repos get the SUSE directory instead.
+  local _releasever='$releasever'
+  if [[ ${PKGTOOL} = zypper ]]; then
+      OS_VER=$(get_suse_os_ver)
+      _releasever=${OS_VER}
+  elif [ -f /etc/os-release ]; then
       OS_VER=$(grep VERSION_ID= /etc/os-release | awk -F'"' '{print $2}' | awk -F'.' '{print $1}')
   fi
   ARCH_LIST="${ARCH} sources"
@@ -682,7 +743,11 @@ function create_yum_repo {
     fi
 
     echo "[${_repo}-${2}-${_key}]" >> ${REPOFILE}
-    echo "name = ${DESCRIPTION} ${2}/${_key} YUM repository" >> ${REPOFILE}
+    if [[ ${PKGTOOL} = zypper ]]; then
+      echo "name = ${DESCRIPTION} ${2}/${_key} repository" >> ${REPOFILE}
+    else
+      echo "name = ${DESCRIPTION} ${2}/${_key} YUM repository" >> ${REPOFILE}
+    fi
     if [[ ${_key} = sources ]]; then
       DIR=SRPMS
       rPATH=""
@@ -696,16 +761,22 @@ function create_yum_repo {
     if [[ "${REPO_NAME}" == *-eol ]]; then
       [[ -z ${USER_NAME} ]] && echo -e "ERROR: ${REPO_NAME} requires user_name for ${REPO_NAME} repository. Use --user_name switch to pass user name" && exit 2
       [[ -z ${REPO_TOKEN} ]] && echo -e "ERROR: ${REPO_NAME} requires repo_token for ${REPO_NAME} repository. Use --repo_token switch to pass repository token" && exit 2
-      echo "baseurl = ${URL}/private/${USER_NAME}-${REPO_TOKEN}/${_repo}/yum/${2}/\$releasever/${DIR}${rPATH}" >> ${REPOFILE}
+      echo "baseurl = ${URL}/private/${USER_NAME}-${REPO_TOKEN}/${_repo}/${RPM_TREE}/${2}/${_releasever}/${DIR}${rPATH}" >> ${REPOFILE}
     else
-      echo "baseurl = ${URL}/${_repo}/yum/${2}/\$releasever/${DIR}${rPATH}" >> ${REPOFILE}
+      echo "baseurl = ${URL}/${_repo}/${RPM_TREE}/${2}/${_releasever}/${DIR}${rPATH}" >> ${REPOFILE}
     fi
     echo "enabled = ${ENABLE}" >> ${REPOFILE}
     echo "gpgcheck = 1" >> ${REPOFILE}
-    if [[ ${OS_VER} == 2023 ]]; then
+    if [[ ${PKGTOOL} = zypper ]]; then
+      echo "autorefresh = 1" >> ${REPOFILE}
+      echo "type = rpm-md" >> ${REPOFILE}
+    fi
+    if [[ ${PKGTOOL} = dnf ]] && [[ ${OS_VER} == 2023 ]]; then
       sed -i 's/$releasever/2023/g' /etc/yum.repos.d/percona*.repo
     fi
-    [[ -n "${CURL_PROXY}" ]] && echo "proxy = ${CURL_PROXY}" >> ${REPOFILE}
+    # zypper has no per-repo proxy setting: it uses /etc/sysconfig/proxy and
+    # the http(s)_proxy environment.
+    [[ -n "${CURL_PROXY}" ]] && [[ ${PKGTOOL} = dnf ]] && echo "proxy = ${CURL_PROXY}" >> ${REPOFILE}
     echo "gpgkey = file:///etc/pki/rpm-gpg/PERCONA-PACKAGING-KEY" >> ${REPOFILE}
     echo >> ${REPOFILE}
   done
@@ -761,7 +832,7 @@ function enable_component {
     echo "#" > ${REPOFILE}
     echo "# This repo is managed by \"$(basename ${0})\" utility, do not edit!" >> ${REPOFILE}
     echo "#" >> ${REPOFILE}
-    if [[ ${PKGTOOL} = dnf ]]; then
+    if [[ ${PKGTOOL} = dnf ]] || [[ ${PKGTOOL} = zypper ]]; then
       create_yum_repo ${1} ${_component}
     elif [[ ${PKGTOOL} = "apt-get" ]]; then
       create_apt_repo ${1} ${_component}
